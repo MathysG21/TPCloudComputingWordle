@@ -1,39 +1,16 @@
-import { Database } from "bun:sqlite";
-import path from "path";
+import mongoose, { Schema, Document } from 'mongoose';
 
-const dbPath = path.join(import.meta.dir, "..", "wordle.db");
+// Connection String (you can change it in your .env later for MongoDB Atlas)
+const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/wordle';
 
-export const db = new Database(dbPath);
-
-// Initialize database schema
-export function initializeDatabase() {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS players (
-      playerId TEXT PRIMARY KEY,
-      gamesPlayed INTEGER DEFAULT 0,
-      gamesWon INTEGER DEFAULT 0,
-      currentStreak INTEGER DEFAULT 0,
-      maxStreak INTEGER DEFAULT 0,
-      lastPlayedDate TEXT,
-      createdAt TEXT DEFAULT CURRENT_TIMESTAMP,
-      updatedAt TEXT DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE TABLE IF NOT EXISTS games (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      playerId TEXT NOT NULL,
-      date TEXT NOT NULL,
-      solution TEXT NOT NULL,
-      attempts TEXT NOT NULL,
-      won INTEGER NOT NULL,
-      createdAt TEXT DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (playerId) REFERENCES players(playerId),
-      UNIQUE(playerId, date)
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_games_playerId ON games(playerId);
-    CREATE INDEX IF NOT EXISTS idx_games_date ON games(date);
-  `);
+export async function initializeDatabase() {
+  try {
+    mongoose.set('strictQuery', false);
+    await mongoose.connect(MONGODB_URI);
+    console.log('? Connected to MongoDB');
+  } catch (error) {
+    console.error('Error connecting to MongoDB:', error);
+  }
 }
 
 export interface PlayerStats {
@@ -53,65 +30,72 @@ export interface GameRecord {
   won: boolean;
 }
 
-export function getPlayerStats(playerId: string): PlayerStats | null {
-  const stmt = db.prepare("SELECT * FROM players WHERE playerId = ?");
-  return stmt.get(playerId) as PlayerStats | null;
+// Schemas
+const playerSchema = new Schema<PlayerStats>({
+  playerId: { type: String, required: true, unique: true },
+  gamesPlayed: { type: Number, default: 0 },
+  gamesWon: { type: Number, default: 0 },
+  currentStreak: { type: Number, default: 0 },
+  maxStreak: { type: Number, default: 0 },
+  lastPlayedDate: { type: String, default: null },
+}, { timestamps: true });
+
+const gameSchema = new Schema<GameRecord>({
+  playerId: { type: String, required: true, index: true },
+  date: { type: String, required: true, index: true },
+  solution: { type: String, required: true },
+  attempts: { type: [String], required: true },
+  won: { type: Boolean, required: true },
+}, { timestamps: true });
+
+// Create a unique composite index for games
+gameSchema.index({ playerId: 1, date: 1 }, { unique: true });
+
+// Models
+export const Player = mongoose.model<PlayerStats>('Player', playerSchema);
+export const Game = mongoose.model<GameRecord>('Game', gameSchema);
+
+// DB functions (now asynchronous)
+export async function getPlayerStats(playerId: string): Promise<PlayerStats | null> {
+  const result = await Player.findOne({ playerId }).lean();
+  if (!result) return null;
+  
+  // Return typed object without mongoose extras
+  return {
+    playerId: result.playerId,
+    gamesPlayed: result.gamesPlayed,
+    gamesWon: result.gamesWon,
+    currentStreak: result.currentStreak,
+    maxStreak: result.maxStreak,
+    lastPlayedDate: result.lastPlayedDate
+  };
 }
 
-export function createOrUpdatePlayerStats(playerId: string, stats: Partial<PlayerStats>) {
-  const existing = getPlayerStats(playerId);
-
-  if (!existing) {
-    const stmt = db.prepare(`
-      INSERT INTO players (playerId, gamesPlayed, gamesWon, currentStreak, maxStreak, lastPlayedDate)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `);
-    stmt.run(
-      playerId,
-      stats.gamesPlayed || 0,
-      stats.gamesWon || 0,
-      stats.currentStreak || 0,
-      stats.maxStreak || 0,
-      stats.lastPlayedDate || null
-    );
-  } else {
-    const stmt = db.prepare(`
-      UPDATE players
-      SET gamesPlayed = ?, gamesWon = ?, currentStreak = ?, maxStreak = ?, lastPlayedDate = ?, updatedAt = CURRENT_TIMESTAMP
-      WHERE playerId = ?
-    `);
-    stmt.run(
-      stats.gamesPlayed !== undefined ? stats.gamesPlayed : existing.gamesPlayed,
-      stats.gamesWon !== undefined ? stats.gamesWon : existing.gamesWon,
-      stats.currentStreak !== undefined ? stats.currentStreak : existing.currentStreak,
-      stats.maxStreak !== undefined ? stats.maxStreak : existing.maxStreak,
-      stats.lastPlayedDate !== undefined ? stats.lastPlayedDate : existing.lastPlayedDate,
-      playerId
-    );
-  }
+export async function createOrUpdatePlayerStats(playerId: string, stats: Partial<PlayerStats>) {
+  await Player.findOneAndUpdate(
+    { playerId },
+    { $set: stats },
+    { upsert: true, new: true, setDefaultsOnInsert: true }
+  );
 }
 
-export function saveGameRecord(record: GameRecord) {
-  const stmt = db.prepare(`
-    INSERT OR REPLACE INTO games (playerId, date, solution, attempts, won)
-    VALUES (?, ?, ?, ?, ?)
-  `);
-
-  const attemptsJson = JSON.stringify(record.attempts);
-  stmt.run(record.playerId, record.date, record.solution, attemptsJson, record.won ? 1 : 0);
+export async function saveGameRecord(record: GameRecord) {
+  await Game.findOneAndUpdate(
+    { playerId: record.playerId, date: record.date },
+    { $set: record },
+    { upsert: true, new: true, setDefaultsOnInsert: true }
+  );
 }
 
-export function getGameRecord(playerId: string, date: string): GameRecord | null {
-  const stmt = db.prepare("SELECT * FROM games WHERE playerId = ? AND date = ?");
-  const result = stmt.get(playerId, date) as any;
-
+export async function getGameRecord(playerId: string, date: string): Promise<GameRecord | null> {
+  const result = await Game.findOne({ playerId, date }).lean();
   if (!result) return null;
 
   return {
     playerId: result.playerId,
     date: result.date,
     solution: result.solution,
-    attempts: JSON.parse(result.attempts),
-    won: result.won === 1,
+    attempts: result.attempts,
+    won: result.won
   };
 }
